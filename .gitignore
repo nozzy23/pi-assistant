@@ -1,0 +1,30 @@
+# === Python ===
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+env/
+
+# === Audio outputs (regenerated each run) ===
+recording.wav
+*.wav
+
+# === External cloned repos ===
+whisper.cpp/
+
+# === Piper TTS (when we add it later) ===
+piper/
+
+# === IDE / Editor files ===
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# === OS files ===
+.DS_Store
+Thumbs.db
+
+# === Logs / debug output ===
+*.log
