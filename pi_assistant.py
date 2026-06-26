@@ -3,13 +3,54 @@ import numpy as np
 import wave
 import subprocess
 import re
+import ollama
 from openwakeword.model import Model
 
+def find_device_by_name(name_substring, kind="input"):
+    """Search audio devices for one whose name contains the substring
+
+    Args:
+        name_substring: Text to look for in the device name (case-insensitive)
+        kind: 'input' to find mics, 'output' to find speakers
+    
+    Returns:
+        The device index (int), or None if not found
+    """
+    devices = sd.query_devices()
+    name_substring = name_substring.lower()
+
+    for idx, dev in enumerate(devices):
+        if name_substring not in dev["name"].lower():
+            continue
+        if kind == "input" and dev["max_input_channels"] > 0:
+            return idx
+        elif kind == "output" and dev["max_output_channels"] > 0:
+            return idx
+
+    return None
+
 # === AUDIO SETTINGS ===
-MIC_DEVICE = 1                    # USB mic (index 1)
-SPEAKER_DEVICE = 2                # USB speaker (index 2)
 MIC_RATE = 48000                  # Native rate your mic supports
 SPEAKER_RATE = 48000              # Native rate your speaker supports
+
+# Resolve devices by name (more robust than hardcore indices)
+# === DIAGNOSTIC: print all audio devices on startup ===
+
+MIC_DEVICE = find_device_by_name("PnP", kind="input")
+SPEAKER_DEVICE = find_device_by_name("Composite", kind="output")
+
+# Show which devices got picked
+if MIC_DEVICE is not None:
+    print(f"[AUDIO] Resolved mic: index {MIC_DEVICE} = {sd.query_devices(MIC_DEVICE)['name']}")
+if SPEAKER_DEVICE is not None:
+    print(f"[AUDIO] Resolved speaker: index {SPEAKER_DEVICE} = {sd.query_devices(SPEAKER_DEVICE)['name']}")
+
+if MIC_DEVICE is None:
+    raise RuntimeError("Could not find USB microphone")
+if SPEAKER_DEVICE is None:
+    raise RuntimeError("Could not find the USB speaker")
+
+print(f"[AUDIO] mic at index {MIC_DEVICE}, Speaker at index {SPEAKER_DEVICE}")
 
 # === WAKE WORD SETTINGS ===
 WAKEWORD_TARGET_RATE = 16000      # OpenWakeWord requires this
@@ -18,11 +59,17 @@ WAKEWORD_MIC_CHUNK = int(WAKEWORD_CHUNK * (MIC_RATE / WAKEWORD_TARGET_RATE))  # 
 WAKEWORD_THRESHOLD = 0.5
 
 # === RECORDING SETTINGS ===
-SILENCE_THRESHOLD = 0.006         # Below this volume = "silence"
+SILENCE_THRESHOLD = 0.015         # Below this volume = "silence"
 SILENCE_DURATION = 1.5            # Seconds of silence before stopping
 MAX_RECORD_TIME = 30.0            # Safety cap
 CHUNK_DURATION = 0.05             # Check audio every 50ms
 RECORD_CHUNK = int(MIC_RATE * CHUNK_DURATION)  # samples per chunk
+
+# === LLM SETTINGS ===
+LLM_MODEL = "gemma3:1b"
+LLM_SYSTEM_PROMPT = """You are a helpful voice assistant running on a Raspberry Pi. 
+Keep responses short, conversational, and natural — like you're speaking out loud. 
+Avoid lists, markdown, or special formatting. Aim for 1-3 sentences."""
 
 # === FILE PATHS ===
 WAKEWORD_MODEL_PATH = "./wakeword.onnx"
@@ -46,26 +93,35 @@ def beep():
 
 def listen_for_wakeword(model):
     """Open mic and listen continuously until wake word is detected."""
-    print("[LISTENING] Say the wake word...")
-    
-    with sd.InputStream(samplerate=MIC_RATE, channels=1, dtype='int16',
-                         blocksize=WAKEWORD_MIC_CHUNK, device=MIC_DEVICE) as stream:
+    print("[LISTENING] say the wake word...")
+
+    WAKE_CONFIRM_FRAMES = 3
+    consecutive_hits = 0
+
+    with sd.InputStream(samplerate=MIC_RATE, channels=1, dtype='int16', 
+                        blocksize=WAKEWORD_MIC_CHUNK, device=MIC_DEVICE) as stream:
         while True:
             audio_chunk, _ = stream.read(WAKEWORD_MIC_CHUNK)
             audio_data = audio_chunk.flatten()
-            
-            # Resample 48kHz → 16kHz using nearest-neighbor
+
+            # Resample 48KHz -> 16KHz
             step = len(audio_data) / WAKEWORD_CHUNK
             indices = np.arange(0, len(audio_data), step)[:WAKEWORD_CHUNK].astype(int)
             resampled = audio_data[indices]
-            
-            # Run prediction
+
             prediction = model.predict(resampled)
-            
+            # Check wake word with sustained-detection filter
+            triggered = False
             for name, score in prediction.items():
                 if score > WAKEWORD_THRESHOLD:
-                    print(f"[WAKE] Detected! ({name}: {score:.3f})")
-                    return    # exit the function — wake word was heard
+                    consecutive_hits += 1
+                    if consecutive_hits >= WAKE_CONFIRM_FRAMES:
+                        print(f"[WAKE] Detected! ({name}: {score:.3f}, hits: {consecutive_hits})")
+                        return
+                    triggered = True
+            # If no wake word in this frame, reset the counter
+            if not triggered:
+                consecutive_hits = max(0, consecutive_hits - 1)
 
 def record_until_silence():
     """Record audio from mic until 1.5s of silence, return the audio buffer."""
@@ -147,11 +203,43 @@ def transcribe(wav_path):
             transcript_lines.append(match.group(1).strip())
     
     transcript = " ".join(transcript_lines).strip()
+    # Remove Whisper's annotation tags (anything in [brackets] or (parentheses))
+    transcript = re.sub(r'\[.*?\]', '', transcript)
+    transcript = re.sub(r'\(.*?\)', '', transcript)
+    transcript = transcript.strip()  
+
+    if not transcript:
+        print("[TRANSCRIBE] No speech detected")
+        return ""
+
     print(f"[TRANSCRIBE] Heard: \"{transcript}\"")
     return transcript
 
+def ask_llm(user_text):
+    """Send user text to Ollama and return the LLM Response"""
+    if not user_text or not user_text.strip():
+        print("[LLM] no input provided, skipping")
+        return ""
+    print(f"[LLM] Thinking...")
+
+    try:
+        response = ollama.chat(
+            model=LLM_MODEL,
+            messages=[
+                {"role": "system", "content": LLM_SYSTEM_PROMPT},
+                {"role": "user", "content": user_text}
+            ]
+        )
+        reply = response.message.content.strip()
+        print(f"[LLM] Reply: \"{reply}\"")
+        return reply
+
+    except Exception as e:
+        print(f"[LLM] Error: {e}")
+        return "Sorry, I couldn't process that."
+
 def main():
-    """Main loop: listen → wake word → beep → record → save → transcribe → repeat."""
+    """Main loop: listen → wake word → beep → record → transcribe → ask LLM -> repeat."""
     print("[INIT] Loading wake word model...")
     model = Model(wakeword_model_paths=[WAKEWORD_MODEL_PATH])
     print("[INIT] Ready!\n")
@@ -163,6 +251,7 @@ def main():
             audio_data = record_until_silence()
             save_wav(audio_data, OUTPUT_WAV)
             text = transcribe(OUTPUT_WAV)
+            reply = ask_llm(text)
             print("[DONE] Back to listening...\n")
     except KeyboardInterrupt:
         print("\n[EXIT] Goodbye!")
