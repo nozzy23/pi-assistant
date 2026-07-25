@@ -32,6 +32,7 @@ def find_device_by_name(name_substring, kind="input"):
 # === AUDIO SETTINGS ===
 MIC_RATE = 48000                  # Native rate your mic supports
 SPEAKER_RATE = 48000              # Native rate your speaker supports
+PIPER_OUTPUT_RATE = 22050         # Rate Piper outputs (from voice model config)
 
 # Resolve devices by name (more robust than hardcore indices)
 # === DIAGNOSTIC: print all audio devices on startup ===
@@ -76,6 +77,8 @@ WAKEWORD_MODEL_PATH = "./wakeword.onnx"
 OUTPUT_WAV = "recording.wav"
 WHISPER_BINARY = "./whisper.cpp/build/bin/whisper-cli"
 WHISPER_MODEL = "./whisper.cpp/models/ggml-base.en.bin"
+PIPER_BINARY = "./piper/piper"
+PIPER_VOICE_MODEL = "./piper/en_GB-semaine-medium.onnx"
 
 def beep():
     """Play a quick acknowledgment beep so user knows we heard the wake word."""
@@ -238,8 +241,51 @@ def ask_llm(user_text):
         print(f"[LLM] Error: {e}")
         return "Sorry, I couldn't process that."
 
+def speak(text):
+    """Convert text to speech using Piper and play through the speaker."""
+    if not text or not text.strip():
+        return
+    
+    print("[SPEAK] Generating audio...")
+
+    try:
+        # Pipe text into Piper, get WAV audion on stdout
+        result = subprocess.run(
+            [PIPER_BINARY, "--model", PIPER_VOICE_MODEL, "--output_file", "-"],
+            input=text.encode(),
+            capture_output=True,
+            timeout=30
+        )
+
+        if result.returncode != 0:
+            print(f"[SPEAK] Piper error: {result.stderr.decode()}")
+            return
+        
+        # Piper's stdout is raw WAV bytes - parse them
+        wav_bytes = result.stdout
+
+        # Skip the 44-byte QAV header, rest is int16 PCM audio
+        audio = np.frombuffer(wav_bytes[44:], dtype=np.int16)
+
+        # Resample 22050 Hz → 48000 Hz for our speaker
+        step = PIPER_OUTPUT_RATE / SPEAKER_RATE
+        indices = np.arange(0, len(audio), step).astype(int)
+        indices = indices[indices < len(audio)]
+        resampled = audio[indices]
+
+        # Play through Speaker
+        print("[SPEAK] Playing...")
+        sd.play(resampled, SPEAKER_RATE, device=SPEAKER_DEVICE)
+        sd.wait()
+
+    except subprocess.TimeoutExpired:
+        print("[SPEAK] Piper timed out")
+    except Exception as e:
+        print(f"[SPEAK] Error: {e}")
+
+
 def main():
-    """Main loop: listen → wake word → beep → record → transcribe → ask LLM -> repeat."""
+    """Main loop: listen → wake word → beep → record → transcribe → ask LLM -> speak -> repeat."""
     print("[INIT] Loading wake word model...")
     model = Model(wakeword_model_paths=[WAKEWORD_MODEL_PATH])
     print("[INIT] Ready!\n")
@@ -252,6 +298,7 @@ def main():
             save_wav(audio_data, OUTPUT_WAV)
             text = transcribe(OUTPUT_WAV)
             reply = ask_llm(text)
+            speak(reply)
             print("[DONE] Back to listening...\n")
     except KeyboardInterrupt:
         print("\n[EXIT] Goodbye!")
